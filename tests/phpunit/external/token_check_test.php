@@ -86,4 +86,33 @@ final class token_check_test extends \advanced_testcase {
         $result = token_check::execute($token);
         $this->assertSame(3, $result['status']);
     }
+
+    public function test_execute_tenant(): void {
+        if (!\core\plugin_manager::instance()->get_plugin_info('tool_mutenancy')) {
+            $this->markTestSkipped('tool_mutenancy is not installed');
+        }
+
+        /** @var \tool_mutenancy_generator $generator */
+        $generator = $this->getDataGenerator()->get_plugin_generator('tool_mutenancy');
+        $syscontext = \context_system::instance();
+
+        $tenant1 = $generator->create_tenant();
+        $tenant2 = $generator->create_tenant();
+        $user1 = $this->getDataGenerator()->create_user(['tenantid' => $tenant1->id]);
+        $user2 = $this->getDataGenerator()->create_user(['tenantid' => $tenant2->id]);
+        $manager = $this->getDataGenerator()->create_user(['tenantid' => $tenant1->id]);
+        $generator->create_tenant_manager(['tenantid' => $tenant1->id, 'userid' => $manager->id]);
+        $tenantmanagerrole = \tool_mutenancy\local\manager::get_role();
+        assign_capability('tool/muloginas:loginas', CAP_ALLOW, $tenantmanagerrole->id, $syscontext);
+
+        $this->setUser($manager);
+        $token = token_create::execute($user1->id)['token'];
+        $result = token_check::execute($token);
+        $this->assertSame(1, $result['status']);
+
+        // Capability removed after token was created.
+        unassign_capability('tool/muloginas:loginas', $tenantmanagerrole->id, $syscontext->id);
+        $result = token_check::execute($token);
+        $this->assertSame(0, $result['status']);
+    }
 }
