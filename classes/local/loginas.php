@@ -35,6 +35,22 @@ final class loginas {
     public const COOKIE_NAME = 'TOOL_MULOGINAS_INCOGNITO';
 
     /**
+     * Capabilities that must not be gained at system level via log-in-as.
+     *
+     * Capabilities that are not defined (for example from missing plugins) are ignored.
+     */
+    public const DANGEROUS_CAPABILITIES = [
+        'moodle/site:config',
+        'moodle/role:manage',
+        'moodle/role:assign',
+        'moodle/role:override',
+        'moodle/user:create',
+        'moodle/user:update',
+        'moodle/user:delete',
+        'tool/mutenancy:admin',
+    ];
+
+    /**
      * Can current user Log-in-as given user?
      *
      * @param stdClass $targetuser
@@ -43,14 +59,7 @@ final class loginas {
     public static function can_loginas(stdClass $targetuser): bool {
         global $USER;
 
-        if (!$targetuser->id || isguestuser($targetuser)) {
-            return false;
-        }
-        if ($targetuser->deleted || !$targetuser->confirmed) {
-            return false;
-        }
-
-        if ($targetuser->id == $USER->id || is_siteadmin($targetuser->id)) {
+        if (!isloggedin() || isguestuser()) {
             return false;
         }
 
@@ -58,8 +67,65 @@ final class loginas {
             return false;
         }
 
-        if (!has_capability('tool/muloginas:loginas', \context_system::instance())) {
+        return self::is_target_allowed($USER, $targetuser);
+    }
+
+    /**
+     * Is user allowed to log in as target user?
+     *
+     * Users with the capability only below system level may log in as members
+     * of tenants only, tenant members only as members of their own tenant.
+     * Nobody except site admins may gain dangerous capabilities at system level.
+     *
+     * @param stdClass $user real user
+     * @param stdClass $targetuser
+     * @return bool
+     */
+    public static function is_target_allowed(stdClass $user, stdClass $targetuser): bool {
+        if (!$targetuser->id || isguestuser($targetuser)) {
             return false;
+        }
+        if ($targetuser->deleted || !$targetuser->confirmed) {
+            return false;
+        }
+        if ($user->deleted || $user->suspended) {
+            return false;
+        }
+        if ($targetuser->id == $user->id || is_siteadmin($targetuser->id)) {
+            return false;
+        }
+
+        if (!has_capability('tool/muloginas:loginas', \context_user::instance($targetuser->id), $user)) {
+            return false;
+        }
+
+        if (is_siteadmin($user->id)) {
+            return true;
+        }
+
+        $syscontext = \context_system::instance();
+
+        if (!has_capability('tool/muloginas:loginas', $syscontext, $user)) {
+            if (!class_exists(\tool_mutenancy\local\tenancy::class) || !\tool_mutenancy\local\tenancy::is_active()) {
+                return false;
+            }
+            $targettenantid = \tool_mutenancy\local\tenancy::get_user_tenantid($targetuser->id);
+            if (!$targettenantid) {
+                return false;
+            }
+            $usertenantid = \tool_mutenancy\local\tenancy::get_user_tenantid($user->id);
+            if ($usertenantid && $usertenantid != $targettenantid) {
+                return false;
+            }
+        }
+
+        foreach (self::DANGEROUS_CAPABILITIES as $capability) {
+            if (!get_capability_info($capability)) {
+                continue;
+            }
+            if (has_capability($capability, $syscontext, $targetuser) && !has_capability($capability, $syscontext, $user)) {
+                return false;
+            }
         }
 
         return true;
@@ -102,10 +168,10 @@ final class loginas {
     /**
      * Is this a valid Log-in-as request token?
      *
-     * NOTE: the request is always marked as used here.
+     * NOTE: the request is marked as used later in log_in_as().
      *
      * @param string $token
-     * @return array|null target user record
+     * @return array|null [target user, request, real user] or null if not valid
      */
     public static function validate_request(string $token): ?array {
         global $DB;
@@ -125,7 +191,8 @@ final class loginas {
             return null;
         }
 
-        if ($request->useragent !== $_SERVER['HTTP_USER_AGENT']) {
+        $useragent = $_SERVER['HTTP_USER_AGENT'] ?? '';
+        if ($useragent === '' || $request->useragent !== $useragent) {
             return null;
         }
 
@@ -144,11 +211,16 @@ final class loginas {
             return null;
         }
 
+        // Permissions might have changed since the token was created.
+        if (!self::is_target_allowed($user, $targetuser)) {
+            return null;
+        }
+
         return [$targetuser, $request, $user];
     }
 
     /**
-     * Set up fake user session and log-in-as target user session.
+     * Log in as real user and then log in as target user in current (Incognito) session.
      *
      * @param stdClass $targetuser
      * @param stdClass $request
@@ -160,7 +232,16 @@ final class loginas {
         $targetuserid = $targetuser->id;
         $realuserid = $user->id;
 
-        $DB->set_field('tool_muloginas_request', 'timeused', time(), ['id' => $request->id]);
+        // Make sure the token cannot be used twice by parallel requests,
+        // the update of one row is atomic, the marker tells us which request won.
+        $marker = 'claim_' . random_string(20);
+        $sql = "UPDATE {tool_muloginas_request}
+                   SET timeused = :now, targetsid = :marker
+                 WHERE id = :id AND timeused IS NULL";
+        $DB->execute($sql, ['now' => time(), 'marker' => $marker, 'id' => $request->id]);
+        if ($DB->get_field('tool_muloginas_request', 'targetsid', ['id' => $request->id]) !== $marker) {
+            throw new \core\exception\coding_exception('Log-in-as request was already used');
+        }
 
         ignore_user_abort(true);
 
@@ -181,6 +262,11 @@ final class loginas {
         }
 
         $DB->set_field('tool_muloginas_request', 'targetsid', $sid, ['id' => $request->id]);
+
+        if (get_config('tool_muloginas', 'notifytarget')) {
+            self::notify_target($targetuser, $user);
+        }
+
         $fullname = fullname($targetuser);
         $message = get_string('loggedinas', 'tool_muloginas', $fullname);
 
@@ -195,13 +281,61 @@ final class loginas {
     }
 
     /**
+     * Do not give log-in-as capability to tenant managers by default.
+     *
+     * @param \tool_mutenancy\hook\tenant_manager_capabilities $hook
+     * @return void
+     */
+    public static function callback_tenant_manager_capabilities(\tool_mutenancy\hook\tenant_manager_capabilities $hook): void {
+        $hook->remove_capability('tool/muloginas:loginas');
+    }
+
+    /**
+     * Notify target user that somebody logged in as them.
+     *
+     * @param stdClass $targetuser
+     * @param stdClass $realuser
+     * @return void
+     */
+    public static function notify_target(stdClass $targetuser, stdClass $realuser): void {
+        global $SITE;
+
+        $oldlang = force_current_language($targetuser->lang);
+        try {
+            $a = (object)[
+                'realuser' => fullname($realuser),
+                'site' => format_string($SITE->fullname, true, ['context' => \context_system::instance(), 'escape' => false]),
+                'time' => userdate(time(), get_string('strftimedatetime', 'langconfig'), \core_date::get_user_timezone($targetuser)),
+            ];
+            $subject = get_string('notification_subject', 'tool_muloginas', $a);
+            $body = get_string('notification_body', 'tool_muloginas', $a);
+        } finally {
+            force_current_language($oldlang);
+        }
+
+        $message = new \core\message\message();
+        $message->component = 'tool_muloginas';
+        $message->name = 'loginas_notification';
+        $message->userfrom = \core_user::get_noreply_user();
+        $message->userto = $targetuser;
+        $message->subject = $subject;
+        $message->fullmessage = $body;
+        $message->fullmessageformat = FORMAT_PLAIN;
+        $message->fullmessagehtml = '<p>' . s($body) . '</p>';
+        $message->smallmessage = $body;
+        $message->notification = 1;
+
+        message_send($message);
+    }
+
+    /**
      * Log out observer.
      *
      * @param \core\event\user_loggedout $event
      * @return void
      */
     public static function user_loggedout(\core\event\user_loggedout $event): void {
-        global $DB, $PAGE, $OUTPUT, $SITE;
+        global $DB;
 
         if (empty($event->other['sessionid'])) {
             return;
@@ -231,25 +365,15 @@ final class loginas {
             return;
         }
 
+        // The event is triggered before the session is terminated in require_logout(),
+        // the finally block there is not executed after redirect, so terminate the session here.
+        \core\session\manager::terminate_current();
+
         // Keep track of session id so that we can reuse the Incognito session if they do not close all windows.
         $DB->set_field('tool_muloginas_request', 'targetsid', session_id(), ['targetsid' => $sid, 'targetuserid' => $userid]);
 
-        $PAGE->set_pagelayout('login');
-        $PAGE->set_context(\context_system::instance());
-        $PAGE->set_url(new \moodle_url('/'));
-        $heading = get_string('info_heading', 'tool_muloginas', format_string($SITE->shortname));
-        $PAGE->set_heading($heading);
-
-        echo $OUTPUT->header();
-
-        echo $OUTPUT->heading($heading);
-
-        echo '<div class="alert alert-warning">';
-        echo get_string('logoutinfo', 'tool_muloginas');
-        echo '</div>';
-
-        echo $OUTPUT->footer();
-        die();
+        // The session is closed now, so show the info on a separate page.
+        redirect(new \moodle_url('/admin/tool/muloginas/loggedout.php'));
     }
 
     /**
@@ -295,11 +419,6 @@ final class loginas {
         $params = ['cutoff' => time() - HOURSECS];
         $DB->delete_records_select('tool_muloginas_request', $select, $params);
 
-        // Delete very old sessions.
-        $select = "timeused < :cutoff";
-        $params = ['cutoff' => time() - DAYSECS * 3];
-        $DB->delete_records_select('tool_muloginas_request', $select, $params);
-
         // Terminate sessions that are more than a day old.
         $select = "targetsid IS NOT NULL AND timeused < :cutoff ";
         $params = ['cutoff' => time() - DAYSECS];
@@ -309,5 +428,10 @@ final class loginas {
             $DB->delete_records('tool_muloginas_request', ['id' => $session->id]);
         }
         $rs->close();
+
+        // Delete records of very old used tokens without sessions.
+        $select = "timeused < :cutoff";
+        $params = ['cutoff' => time() - DAYSECS * 3];
+        $DB->delete_records_select('tool_muloginas_request', $select, $params);
     }
 }

@@ -76,4 +76,35 @@ final class token_create_test extends \advanced_testcase {
             $this->assertSame('Invalid parameter value detected (Cannot log-in-as given user)', $ex->getMessage());
         }
     }
+
+    public function test_execute_tenant(): void {
+        if (!\core\plugin_manager::instance()->get_plugin_info('tool_mutenancy')) {
+            $this->markTestSkipped('tool_mutenancy is not installed');
+        }
+
+        /** @var \tool_mutenancy_generator $generator */
+        $generator = $this->getDataGenerator()->get_plugin_generator('tool_mutenancy');
+        $syscontext = \context_system::instance();
+
+        $tenant1 = $generator->create_tenant();
+        $tenant2 = $generator->create_tenant();
+        $user1 = $this->getDataGenerator()->create_user(['tenantid' => $tenant1->id]);
+        $user2 = $this->getDataGenerator()->create_user(['tenantid' => $tenant2->id]);
+        $manager = $this->getDataGenerator()->create_user(['tenantid' => $tenant1->id]);
+        $generator->create_tenant_manager(['tenantid' => $tenant1->id, 'userid' => $manager->id]);
+        $tenantmanagerrole = \tool_mutenancy\local\manager::get_role();
+        assign_capability('tool/muloginas:loginas', CAP_ALLOW, $tenantmanagerrole->id, $syscontext);
+
+        $this->setUser($manager);
+        $result = token_create::execute($user1->id);
+        $this->assertSame(40, strlen($result['token']));
+
+        try {
+            token_create::execute($user2->id);
+            $this->fail('exception expected');
+        } catch (\core\exception\moodle_exception $ex) {
+            $this->assertInstanceOf(\core\exception\invalid_parameter_exception::class, $ex);
+            $this->assertSame('Invalid parameter value detected (Cannot log-in-as given user)', $ex->getMessage());
+        }
+    }
 }
