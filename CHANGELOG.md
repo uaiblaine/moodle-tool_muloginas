@@ -4,15 +4,15 @@ Plugin versioning is derived from Moodle releases, it does not comply with the s
 
 The format of this change log follows the advice given at [Keep a CHANGELOG](https://keepachangelog.com).
 
-## [Unreleased]
+## [v5.3.2.01](https://github.com/mutms/moodle-tool_muloginas/compare/v5.0.12.02...v5.3.2.01) - 2026-12-XX
 
 ### Added
 
 - Optional notification of target users when somebody logs in as them, disabled by default
-- Czech translation and AI-produced previews of German, French, Italian, Portuguese and Spanish translations
 
 ### Changed
 
+- tool_mulib plugin is required
 - `tool/muloginas:loginas` capability is now defined in user context, it can be added to Tenant manager role
   to allow log in as members of their tenant (not granted by default)
 - Users with the capability below system level can log in as tenant members only, never as global users
